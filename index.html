@@ -92,11 +92,12 @@
         }
         video {
             width: 100%;
+            height: auto;
             background: #000;
             border-radius: 8px;
             display: block;
-            max-height: 50vh;
-            object-fit: cover;
+            max-height: 60vh;
+            object-fit: contain;
         }
         .hidden { display: none !important; }
         .status-box {
@@ -208,8 +209,10 @@
         }
         .cam-card video {
             border-radius: 0;
-            height: 220px;
-            max-height: none;
+            width: 100%;
+            height: auto;
+            max-height: 360px;
+            object-fit: contain;
             background: #000;
         }
         .standby-screen {
@@ -963,8 +966,8 @@
         const oldAudioTracks = rawStream ? rawStream.getAudioTracks() : [];
 
         const videoConstraint = specificDeviceId
-            ? { deviceId: { exact: specificDeviceId } }
-            : { facingMode: currentFacingMode };
+            ? { deviceId: { exact: specificDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+            : { facingMode: currentFacingMode, width: { ideal: 1920 }, height: { ideal: 1080 } };
 
         // Gunakan constraint audio standar tanpa sampleRate kaku agar tidak ditolak HP Android
         const audioConstraint = {
@@ -1164,6 +1167,12 @@
                 vid.play().catch(() => {});
             }
             const hasAudio = stream.getAudioTracks().length > 0;
+            if (vid) {
+                vid.onloadedmetadata = () => {
+                    const res = (vid.videoWidth && vid.videoHeight) ? ` ${vid.videoWidth}x${vid.videoHeight}` : '';
+                    setCardStatus(targetId, hasAudio ? `Siaran aktif${res} (Video + Suara)` : `Siaran aktif${res} (Tanpa suara)`);
+                };
+            }
             setCardStatus(targetId, hasAudio ? 'Siaran aktif (Video + Suara)' : 'Siaran aktif (Tanpa suara)');
         });
 
@@ -1373,10 +1382,13 @@
 
     function getSupportedVideoMime() {
         const candidates = [
+            'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+            'video/mp4;codecs=h264,aac',
+            'video/mp4;codecs=avc1,mp4a',
+            'video/mp4',
+            'video/webm;codecs=h264,opus',
             'video/webm;codecs=vp8,opus',
-            'video/webm;codecs=vp9,opus',
-            'video/webm',
-            'video/mp4'
+            'video/webm'
         ];
         return candidates.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
     }
@@ -1417,17 +1429,22 @@
         };
 
         dev.videoRec.onstop = () => {
-            const type = mimeType || 'video/webm';
-            const ext = type.includes('mp4') ? 'mp4' : 'webm';
+            const isMp4 = mimeType.includes('mp4');
+            const type = isMp4 ? mimeType : (mimeType || 'video/webm');
+            const ext = isMp4 ? 'mp4' : 'webm';
             const blob = new Blob(dev.videoChunks, { type });
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
-            downloadBlob(blob, `video-${safeFileName(dev.name)}-${ts}.${ext}`);
+            const vidEl = document.getElementById('vid-' + targetId);
+            const resLabel = (vidEl && vidEl.videoWidth) ? `${vidEl.videoWidth}x${vidEl.videoHeight}` : 'auto';
+            downloadBlob(blob, `video-${safeFileName(dev.name)}-${resLabel}-${ts}.${ext}`);
             if (btn) {
                 btn.innerText = '🔴 Rekam Video';
                 btn.classList.remove('btn-stop');
                 btn.classList.add('btn-rec');
             }
-            setCardStatus(targetId, 'Rekaman video + suara disimpan!');
+            setCardStatus(targetId, isMp4
+                ? `Rekaman MP4 (${resLabel}) disimpan!`
+                : `Browser ini belum mendukung MP4 native, disimpan sebagai .webm (${resLabel})`);
             updateStats();
         };
 
