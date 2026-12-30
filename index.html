@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Multi-Kamera & Pemantau P2P Pro</title>
     <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/fix-webm-duration@1.0.5/fix-webm-duration.js"></script>
     <style>
         :root {
             --bg: #101216;
@@ -1363,16 +1364,13 @@
     function safeStopRecorder(dev, kind) {
         const rec = kind === 'video' ? dev.videoRec : dev.audioRec;
         if (rec && rec.state === 'recording') {
-            try { rec.requestData(); } catch (e) {}
             try { rec.stop(); } catch (e) {}
         }
     }
 
-    // Prioritaskan MP4 asli (paling aman & tahan rusak di semua HP/Windows), lalu WebM
+    // Gunakan format WebM (paling stabil di browser/WebRTC)
     function getSupportedVideoConfig() {
         const candidates = [
-            { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
-            { mime: 'video/mp4', ext: 'mp4' },
             { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
             { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
             { mime: 'video/webm', ext: 'webm' }
@@ -1392,6 +1390,19 @@
         return candidates.find(c => MediaRecorder.isTypeSupported(c.mime)) || { mime: '', ext: 'webm' };
     }
 
+    // Perbaiki durasi pada header WebM agar bisa digeser (seek) & tidak dianggap rusak
+    function fixWebmDurationFallback(blob, durationMs) {
+        return new Promise((resolve) => {
+            if (typeof window.ysFixWebmDuration === 'function') {
+                window.ysFixWebmDuration(blob, durationMs, (fixedBlob) => {
+                    resolve(fixedBlob || blob);
+                });
+            } else {
+                resolve(blob);
+            }
+        });
+    }
+
     function toggleVideoRecord(targetId) {
         const dev = monitoredDevices.get(targetId);
         if (!dev || !dev.stream) {
@@ -1401,18 +1412,46 @@
         const btn = document.getElementById('vrec-' + targetId);
 
         if (dev.videoRec && dev.videoRec.state === 'recording') {
-            setCardStatus(targetId, 'Menyimpan file video dengan aman...');
+            setCardStatus(targetId, 'Menyimpan file video .webm dengan aman...');
             safeStopRecorder(dev, 'video');
             return;
         }
 
         const vidEl = document.getElementById('vid-' + targetId);
-        if (vidEl && (!vidEl.videoWidth || !vidEl.videoHeight)) {
+        if (!vidEl || !vidEl.videoWidth || !vidEl.videoHeight) {
             alert('Menunggu gambar kamera muncul sepenuhnya sebelum merekam.');
             return;
         }
 
+        // Gunakan Canvas berukuran tetap (sesuai resolusi asli kamera saat mulai rekam)
+        // agar file WebM tidak rusak walau jaringan lag atau kamera ganti lensa di tengah jalan
+        const recWidth = vidEl.videoWidth;
+        const recHeight = vidEl.videoHeight;
+        const recCanvas = document.createElement('canvas');
+        recCanvas.width = recWidth;
+        recCanvas.height = recHeight;
+        const recCtx = recCanvas.getContext('2d');
+
+        dev.isDrawingRec = true;
+        const drawFrame = () => {
+            if (!dev.isDrawingRec) return;
+            try {
+                if (vidEl.readyState >= 2) {
+                    recCtx.drawImage(vidEl, 0, 0, recWidth, recHeight);
+                }
+            } catch (e) {}
+            dev.recDrawTimer = requestAnimationFrame(drawFrame);
+        };
+        drawFrame();
+
+        const canvasStream = recCanvas.captureStream(25);
+        const audioTracks = dev.stream.getAudioTracks();
+        if (audioTracks.length > 0) {
+            canvasStream.addTrack(audioTracks[0]);
+        }
+
         dev.videoChunks = [];
+        dev.recStartTime = Date.now();
         const cfg = getSupportedVideoConfig();
         const opts = {
             videoBitsPerSecond: 2500000,
@@ -1421,39 +1460,43 @@
         if (cfg.mime) opts.mimeType = cfg.mime;
 
         try {
-            dev.videoRec = new MediaRecorder(dev.stream, opts);
+            dev.videoRec = new MediaRecorder(canvasStream, opts);
         } catch (e) {
-            dev.videoRec = new MediaRecorder(dev.stream);
+            dev.videoRec = new MediaRecorder(canvasStream);
         }
 
         dev.videoRec.ondataavailable = (ev) => {
             if (ev.data && ev.data.size > 0) dev.videoChunks.push(ev.data);
         };
 
-        dev.videoRec.onstop = () => {
+        dev.videoRec.onstop = async () => {
+            dev.isDrawingRec = false;
+            if (dev.recDrawTimer) cancelAnimationFrame(dev.recDrawTimer);
+            const durationMs = Math.max(0, Date.now() - (dev.recStartTime || Date.now()));
             const actualMime = dev.videoRec.mimeType || cfg.mime || 'video/webm';
-            const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
-            const blob = new Blob(dev.videoChunks, { type: actualMime });
+            const ext = 'webm';
+            const rawBlob = new Blob(dev.videoChunks, { type: actualMime });
+            const fixedBlob = await fixWebmDurationFallback(rawBlob, durationMs);
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
-            const resText = (vidEl && vidEl.videoWidth) ? `-${vidEl.videoWidth}x${vidEl.videoHeight}` : '';
-            downloadBlob(blob, `video-${safeFileName(dev.name)}${resText}-${ts}.${ext}`);
+            downloadBlob(fixedBlob, `video-${safeFileName(dev.name)}-${recWidth}x${recHeight}-${ts}.${ext}`);
             dev.videoChunks = [];
             if (btn) {
                 btn.innerText = '🔴 Rekam Video';
                 btn.classList.remove('btn-stop');
                 btn.classList.add('btn-rec');
             }
-            setCardStatus(targetId, `Video .${ext} tersimpan (${(blob.size / 1024 / 1024).toFixed(2)} MB)`);
+            setCardStatus(targetId, `Video .${ext} tersimpan (${(fixedBlob.size / 1024 / 1024).toFixed(2)} MB)`);
             updateStats();
         };
 
+        // Rekam utuh tanpa timeslice terlalu kecil agar struktur cluster WebM lebih rapi
         dev.videoRec.start(1000);
         if (btn) {
             btn.innerText = '⏹ Stop Video';
             btn.classList.remove('btn-rec');
             btn.classList.add('btn-stop');
         }
-        setCardStatus(targetId, `<span class="rec-indicator">● MEREKAM (.${cfg.ext.toUpperCase()})...</span>`);
+        setCardStatus(targetId, `<span class="rec-indicator">● MEREKAM (.WEBM ${recWidth}×${recHeight})...</span>`);
         updateStats();
     }
 
